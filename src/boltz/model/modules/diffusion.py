@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from math import sqrt
+from math import isfinite, sqrt
 
 import torch
 import torch.nn.functional as F
 from einops import rearrange
+from fairscale.nn.checkpoint.checkpoint_activations import disable_checkpointing
 from torch import nn
 from torch.nn import Module
 
@@ -38,6 +39,38 @@ from boltz.model.modules.utils import (
 from boltz.model.potentials.potentials import get_potentials
 
 
+class _CaDistanceRBF(Module):
+    """Embed Cα pair distances in ångströms for token attention."""
+
+    def __init__(self, token_z: int, num_basis: int, max_distance: float) -> None:
+        super().__init__()
+        if type(num_basis) is not int or num_basis < 2:
+            msg = "ca_rbf.num_basis must be an integer of at least 2."
+            raise ValueError(msg)
+        if not isfinite(max_distance) or max_distance <= 0:
+            msg = "ca_rbf.max_distance must be positive and finite."
+            raise ValueError(msg)
+        self.register_buffer("centers", torch.linspace(0, max_distance, num_basis))
+        self.width = max_distance / (num_basis - 1)
+        self.projection = LinearNoBias(num_basis, token_z)
+        init.final_init_(self.projection.weight)
+
+    def forward(self, ca_coords: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        ca_coords = ca_coords.masked_fill(~mask.unsqueeze(-1), 0)
+        if ca_coords.dtype in (torch.float16, torch.bfloat16):
+            ca_coords = ca_coords.float()
+        delta = ca_coords[:, :, None] - ca_coords[:, None, :]
+        # Explicit distances support double backward, including at coincident atoms.
+        distances = (delta.square().sum(dim=-1) + 1e-8).sqrt()
+        offsets = (distances.unsqueeze(-1) - self.centers) / self.width
+        basis = torch.exp(-0.5 * offsets.square())
+        pair_mask = mask[:, :, None] & mask[:, None, :]
+        pair_mask &= ~torch.eye(mask.shape[1], dtype=torch.bool, device=mask.device)
+        return self.projection(basis.to(self.projection.weight.dtype)).masked_fill(
+            ~pair_mask.unsqueeze(-1), 0
+        )
+
+
 class DiffusionModule(Module):
     """Diffusion module"""
 
@@ -61,6 +94,8 @@ class DiffusionModule(Module):
         conditioning_transition_layers: int = 2,
         activation_checkpointing: bool = False,
         offload_to_cpu: bool = False,
+        use_energy_head: bool = False,
+        ca_rbf: dict | None = None,
         **kwargs,
     ) -> None:
         """Initialize the diffusion module.
@@ -103,6 +138,10 @@ class DiffusionModule(Module):
             Whether to use activation checkpointing, by default False.
         offload_to_cpu : bool, optional
             Whether to offload the activations to CPU, by default False.
+        use_energy_head : bool, optional
+            Whether to enable the atom decoder energy head.
+        ca_rbf : dict, optional
+            Gaussian basis settings for Cα distances in the energy path.
 
         """
         super().__init__()
@@ -163,7 +202,12 @@ class DiffusionModule(Module):
             atom_decoder_depth=atom_decoder_depth,
             atom_decoder_heads=atom_decoder_heads,
             activation_checkpointing=activation_checkpointing,
+            use_energy_head=use_energy_head,
         )
+        if ca_rbf is not None and not use_energy_head:
+            msg = "Cα distance RBF features require the energy head."
+            raise ValueError(msg)
+        self.ca_rbf = _CaDistanceRBF(token_z, **ca_rbf) if ca_rbf is not None else None
 
     def forward(
         self,
@@ -176,14 +220,20 @@ class DiffusionModule(Module):
         feats,
         multiplicity=1,
         model_cache=None,
+        return_energy=False,
+        ca_coords=None,
     ):
+        use_ca_rbf = return_energy and self.ca_rbf is not None
+        if use_ca_rbf and ca_coords is None:
+            msg = "Cα distance RBF features require noisy Cα coordinates in ångströms."
+            raise ValueError(msg)
         s, normed_fourier = self.single_conditioner(
             times=times,
             s_trunk=s_trunk.repeat_interleave(multiplicity, 0),
             s_inputs=s_inputs.repeat_interleave(multiplicity, 0),
         )
 
-        if model_cache is None or len(model_cache) == 0:
+        if use_ca_rbf or model_cache is None or len(model_cache) == 0:
             z = self.pairwise_conditioner(
                 z_trunk=z_trunk, token_rel_pos_feats=relative_position_encoding
             )
@@ -204,18 +254,25 @@ class DiffusionModule(Module):
         a = a + self.s_to_a_linear(s)
 
         mask = feats["token_pad_mask"].repeat_interleave(multiplicity, 0)
+        token_multiplicity = multiplicity
+        token_cache = model_cache
+        if use_ca_rbf:
+            z = z.repeat_interleave(multiplicity, 0) + self.ca_rbf(ca_coords, mask.bool())
+            # The RBF residual is already per query and its attention bias is dynamic.
+            token_multiplicity = 1
+            token_cache = None
         a = self.token_transformer(
             a,
             mask=mask.float(),
             s=s,
-            z=z,  # note z is not expanded with multiplicity until after bias is computed
-            multiplicity=multiplicity,
-            model_cache=model_cache,
+            z=z,
+            multiplicity=token_multiplicity,
+            model_cache=token_cache,
         )
         a = self.a_norm(a)
 
         # Broadcast token activations to atoms and run Sequence-local Atom Attention
-        r_update = self.atom_attention_decoder(
+        decoder_out = self.atom_attention_decoder(
             a=a,
             q=q_skip,
             c=c_skip,
@@ -224,9 +281,13 @@ class DiffusionModule(Module):
             multiplicity=multiplicity,
             to_keys=to_keys,
             model_cache=model_cache,
+            return_energy=return_energy,
         )
 
-        return {"r_update": r_update, "token_a": a.detach()}
+        if return_energy:
+            return {"energy": decoder_out}
+
+        return {"r_update": decoder_out, "token_a": a.detach()}
 
 
 class OutTokenFeatUpdate(Module):
@@ -400,6 +461,53 @@ class AtomDiffusion(Module):
 
     def c_noise(self, sigma):
         return log(sigma / self.sigma_data) * 0.25
+
+    def forward_energy(self, ca_coords, sigma, feats, multiplicity=1, **conditioning):
+        """Evaluate the energy of token-aligned, unscaled Cα coordinates."""
+        score_model = getattr(self.score_model, "_orig_mod", self.score_model)
+        if score_model.atom_attention_decoder.energy_head is None:
+            msg = "Enable score_model_args.use_energy_head to predict energy."
+            raise ValueError(msg)
+
+        token_mask = feats["token_pad_mask"].bool()
+        batch_size, num_tokens = token_mask.shape
+        if ca_coords.shape != (batch_size * multiplicity, num_tokens, 3):
+            msg = "ca_coords must have shape (batch * diffusion_samples, tokens, 3)."
+            raise ValueError(msg)
+
+        atom_to_token = feats["atom_to_token"]
+        atom_names = feats["ref_atom_name_chars"].argmax(dim=-1)
+        # Atom names use four ASCII characters offset by 32.
+        ca_name = atom_names.new_tensor([ord(char) - 32 for char in "CA  "])
+        ca_atoms = (atom_names == ca_name).all(dim=-1) & feats["atom_pad_mask"].bool()
+        ca_count = (atom_to_token * ca_atoms.unsqueeze(-1)).sum(dim=1)
+        protein = feats["mol_type"] == const.chain_type_ids["PROTEIN"]
+        if (token_mask & (~protein | (ca_count != 1))).any():
+            msg = "Energy prediction requires one Cα atom per active protein token."
+            raise ValueError(msg)
+
+        token_mask = token_mask.repeat_interleave(multiplicity, 0)
+        ca_coords = ca_coords.masked_fill(~token_mask.unsqueeze(-1), 0)
+        atom_to_token = atom_to_token.repeat_interleave(multiplicity, 0).to(ca_coords)
+        atom_coords = torch.bmm(atom_to_token, ca_coords)
+
+        sigma = torch.as_tensor(sigma, dtype=ca_coords.dtype, device=ca_coords.device)
+        sigma = sigma.reshape(-1).expand(len(ca_coords))
+        if not ((sigma > 0) & sigma.isfinite()).all():
+            msg = "Energy prediction requires a finite, positive sigma."
+            raise ValueError(msg)
+
+        # The reentrant checkpoint wrapper is incompatible with autograd.grad.
+        with disable_checkpointing():
+            return score_model(
+                r_noisy=self.c_in(sigma[:, None, None]) * atom_coords,
+                times=self.c_noise(sigma),
+                feats=feats,
+                multiplicity=multiplicity,
+                return_energy=True,
+                ca_coords=ca_coords,
+                **conditioning,
+            )["energy"]
 
     def preconditioned_network_forward(
         self,

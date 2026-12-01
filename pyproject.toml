@@ -23,7 +23,7 @@ dependencies = [
     "fairscale==0.4.13",
     "mashumaro==3.14",
     "modelcif==1.2",
-    "wandb==0.18.7",
+    "tensorboard==2.20.0",
     "click==8.1.7",
     "pyyaml==6.0.2",
     "biopython==1.84",
@@ -40,6 +40,7 @@ boltz = "boltz.main:cli"
 [project.optional-dependencies]
 lint = ["ruff"]
 test = ["pytest", "requests"]
+trajectory = ["MDAnalysis>=2.9,<3"]
 cuda = [
     "cuequivariance_ops_cu12>=0.5.0",
     "cuequivariance_ops_torch_cu12>=0.5.0",

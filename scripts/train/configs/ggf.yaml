@@ -1,0 +1,127 @@
+trainer:
+  accelerator: gpu
+  devices: 1
+  num_nodes: 1
+  precision: 32
+  gradient_clip_val: 10.0
+  max_epochs: -1
+  limit_val_batches: 0
+
+pretrained: weights/boltz1.ckpt
+resume: null
+# The training-only source saves last.ckpt at the end of each epoch.
+save_top_k: 0
+
+data:
+  datasets:
+    - _target_: boltz.data.module.training.DatasetConfig
+      target_dir: rcsb_data/trp_cage
+      msa_dir: ""
+      trajectory_path: rcsb_data/trp_cage/trp_cage.xtc
+      trajectory_ccd_path: &ccd_path experiments/scratch/.cache/boltz/ccd.pkl
+      prob: 1.0
+      sampler:
+        _target_: boltz.data.sample.random.RandomSampler
+      cropper:
+        _target_: boltz.data.crop.boltz.BoltzCropper
+        min_neighborhood: 0
+        max_neighborhood: 40
+
+  filters: []
+  tokenizer:
+    _target_: boltz.data.tokenize.boltz.BoltzTokenizer
+  featurizer:
+    _target_: boltz.data.feature.featurizer.BoltzFeaturizer
+  symmetries: *ccd_path
+  max_tokens: 20
+  max_atoms: 160
+  max_seqs: 1
+  samples_per_epoch: 4096
+  batch_size: 4
+  num_workers: 4
+  random_seed: 42
+  pin_memory: true
+  min_dist: 2.0
+  max_dist: 22.0
+  num_bins: 64
+  atoms_per_window_queries: 32
+
+model:
+  _target_: boltz.model.models.boltz1.Boltz1
+  atom_s: 128
+  atom_z: 16
+  token_s: 384
+  token_z: 128
+  num_bins: 64
+  atom_feature_dim: 389
+  atoms_per_window_queries: 32
+  atoms_per_window_keys: 128
+  use_kernels: false
+  ema: false
+  structure_prediction_training: true
+  confidence_prediction: false
+  confidence_model_args: {}
+
+  embedder_args:
+    atom_encoder_depth: 3
+    atom_encoder_heads: 4
+
+  msa_args:
+    msa_s: 64
+    msa_blocks: 4
+    msa_dropout: 0.15
+    z_dropout: 0.25
+    pairwise_head_width: 32
+    pairwise_num_heads: 4
+    activation_checkpointing: true
+    offload_to_cpu: false
+
+  pairformer_args:
+    num_blocks: 48
+    num_heads: 16
+    dropout: 0.25
+    activation_checkpointing: true
+    offload_to_cpu: false
+
+  score_model_args:
+    use_energy_head: true
+    sigma_data: 16
+    dim_fourier: 256
+    atom_encoder_depth: 3
+    atom_encoder_heads: 4
+    token_transformer_depth: 24
+    token_transformer_heads: 16
+    atom_decoder_depth: 3
+    atom_decoder_heads: 4
+    conditioning_transition_layers: 2
+    activation_checkpointing: false
+    offload_to_cpu: false
+
+  ggf_loss_args:
+    h: 0.1
+    # Gaussian proposal standard deviations are sampled log-uniformly in Å.
+    sigma_min: 0.1
+    sigma_max: 2.5
+    # Boltz-1 conditioning sigma is fixed for every noisy query.
+    conditioning_sigma: 0.5
+
+  training_args:
+    recycling_steps: 3
+    adam_beta_1: 0.9
+    adam_beta_2: 0.95
+    adam_eps: 0.00000001
+    lr_scheduler: null
+    base_lr: 0.00001
+    energy_head_lr: 0.0001
+
+  validation_args:
+    recycling_steps: 3
+    sampling_steps: 200
+    diffusion_samples: 5
+    symmetry_correction: true
+    run_confidence_sequentially: false
+
+  diffusion_process_args:
+    sigma_data: 16
+
+  diffusion_loss_args: {}

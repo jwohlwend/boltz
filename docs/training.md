@@ -41,7 +41,7 @@ wget https://boltz1.s3.us-east-2.amazonaws.com/symmetry.pkl
 
 ## Modify the configuration file
 
-The training script requires a configuration file to run. This file specifies the paths to the data, the output directory, and other parameters of the data, model and training process. 
+The training script requires a configuration file to run. This file specifies the paths to the data and other parameters of the data, model and training process.
 
 We provide under `scripts/train/configs` a template configuration file analogous to the one we used for training the structure model (`structure.yaml`) and the confidence model (`confidence.yaml`).
 
@@ -51,8 +51,7 @@ The following are the main parameters that you should modify in the configuratio
 trainer:
   devices: 1
 
-output: SET_PATH_HERE                 # Path to the output directory  
-resume: PATH_TO_CHECKPOINT_FILE       # Path to a checkpoint file to resume training from if any null otherwise
+resume: null                          # Checkpoint path when resuming training
 
 data:
   datasets:
@@ -97,7 +96,7 @@ Here is an example of how to set multiple dataset sources like the PDB and OpenF
 
 ## Run the training script
 
-Before running the full training, we recommend using the debug flag. This turns off DDP (sets single device) and sets `num_workers` to 0 so everything is in a single process, as well as disabling wandb:
+Before running the full training, we recommend using the debug flag. It uses one device and sets `num_workers` to 0.
 
     python scripts/train/train.py scripts/train/configs/structure.yaml debug=1
 
@@ -108,6 +107,24 @@ Once that seems to run okay, you can kill it and launch the training run:
 We also provide a different configuration file to train the confidence model:
 
     python scripts/train/train.py scripts/train/configs/confidence.yaml
+
+Each new run creates `training_out/<config stem>/<adjective>_<animal>_<YYYY-MM-DD_HH-MM-SSZ>/`
+at the repository root. For example, `structure.yaml` uses the `training_out/structure/` parent
+directory. Run names use random words and a UTC timestamp. Checkpoints go in `checkpoints/`,
+console output in `train.log`, and metrics in `tensorboard/`. Distributed workers have separate
+`train.rank<N>.log` files. The resolved configuration is saved as `run.yaml`.
+
+To view training metrics, run this command from the repository root.
+
+    tensorboard --logdir training_out
+
+Set `resume` to a checkpoint path to continue training. Resuming from a checkpoint in a managed
+run's `checkpoints/` directory continues in that run folder, preserves its original `run.yaml`,
+and adds a timestamped `resume_*.yaml`. Checkpoints from outside the managed layout can be used
+as resume sources in a new run folder and are read from their existing paths.
+
+Archived configurations may still contain `output` or `wandb`. The automatic run directory and
+TensorBoard logger apply to those configurations as well.
 
 
 ## Processing raw data

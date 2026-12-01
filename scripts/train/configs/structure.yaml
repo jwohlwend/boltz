@@ -1,18 +1,12 @@
 trainer:
   accelerator: gpu
   devices: 1
+  num_nodes: 1
   precision: 32
   gradient_clip_val: 10.0
   max_epochs: -1
   accumulate_grad_batches: 128    # to adjust depending on the number of devices
 
-# Optional set wandb here
-# wandb:
-#   name: boltz
-#   project: boltz
-#   entity: boltz
-
-output: SET_PATH_HERE
 pretrained: PATH_TO_CHECKPOINT_FILE
 resume: null
 disable_checkpoint: false
@@ -75,7 +69,7 @@ data:
   compute_constraint_features: false
 
 model:
-  _target_: boltz.model.model.Boltz1
+  _target_: boltz.model.models.boltz1.Boltz1
   atom_s: 128
   atom_z: 16
   token_s: 384
@@ -112,6 +106,7 @@ model:
     offload_to_cpu: false
 
   score_model_args:
+    use_energy_head: false
     sigma_data: 16
     dim_fourier: 256
     atom_encoder_depth: 3

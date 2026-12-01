@@ -12,6 +12,7 @@ from boltz.data.crop.cropper import Cropper
 from boltz.data.feature.featurizer import BoltzFeaturizer
 from boltz.data.feature.symmetry import get_symmetries
 from boltz.data.filter.dynamic.filter import DynamicFilter
+from boltz.data.module.trajectory import ProteinTrajectory
 from boltz.data.pad import pad_to_max
 from boltz.data.sample.sampler import Sample, Sampler
 from boltz.data.tokenize.tokenizer import Tokenizer
@@ -30,6 +31,8 @@ class DatasetConfig:
     filters: Optional[list] = None
     split: Optional[str] = None
     manifest_path: Optional[str] = None
+    trajectory_path: Optional[str] = None
+    trajectory_ccd_path: Optional[str] = None
 
 
 @dataclass
@@ -66,6 +69,8 @@ class DataConfig:
     binder_pocket_sampling_geometric_p: float = 0.0
     val_batch_size: int = 1
     compute_constraint_features: bool = False
+    persistent_workers: bool = False
+    prefetch_factor: int = 2
 
 
 @dataclass
@@ -80,6 +85,7 @@ class Dataset:
     cropper: Cropper
     tokenizer: Tokenizer
     featurizer: BoltzFeaturizer
+    trajectory: Optional[ProteinTrajectory] = None
 
 
 def load_input(record: Record, target_dir: Path, msa_dir: Path) -> Input:
@@ -230,8 +236,12 @@ class TrainingDataset(torch.utils.data.Dataset):
         self.binder_pocket_sampling_geometric_p = binder_pocket_sampling_geometric_p
         self.return_symmetries = return_symmetries
         self.compute_constraint_features = compute_constraint_features
+        self.overfit = overfit
         self.samples = []
         for dataset in datasets:
+            if dataset.trajectory is not None:
+                self.samples.append(None)
+                continue
             records = dataset.manifest.records
             if overfit is not None:
                 records = records[:overfit]
@@ -259,17 +269,21 @@ class TrainingDataset(torch.utils.data.Dataset):
         )
         dataset = self.datasets[dataset_idx]
 
-        # Get a sample from the dataset
-        sample: Sample = next(self.samples[dataset_idx])
-
-        # Get the structure
-        try:
-            input_data = load_input(sample.record, dataset.target_dir, dataset.msa_dir)
-        except Exception as e:
-            print(
-                f"Failed to load input for {sample.record.id} with error {e}. Skipping."
-            )
-            return self.__getitem__(idx)
+        if dataset.trajectory is not None:
+            frame_count = len(dataset.trajectory)
+            if self.overfit is not None:
+                frame_count = min(frame_count, self.overfit)
+            sample = Sample(record=dataset.trajectory.record)
+            input_data = dataset.trajectory.load(np.random.randint(frame_count))
+        else:
+            sample = next(self.samples[dataset_idx])
+            try:
+                input_data = load_input(sample.record, dataset.target_dir, dataset.msa_dir)
+            except Exception as e:
+                print(
+                    f"Failed to load input for {sample.record.id} with error {e}. Skipping."
+                )
+                return self.__getitem__(idx)
 
         # Tokenize structure
         try:
@@ -506,8 +520,12 @@ class BoltzTrainingDataModule(pl.LightningDataModule):
 
         assert self.cfg.val_batch_size == 1, "Validation only works with batch size=1."
 
-        # Load symmetries
-        symmetries = get_symmetries(cfg.symmetries)
+        # The trajectory-only GGF path does not consume ligand symmetries.
+        symmetries = (
+            get_symmetries(cfg.symmetries)
+            if cfg.return_train_symmetries or cfg.return_val_symmetries
+            else {}
+        )
 
         # Load datasets
         train: list[Dataset] = []
@@ -517,6 +535,29 @@ class BoltzTrainingDataModule(pl.LightningDataModule):
             # Set target_dir
             target_dir = Path(data_config.target_dir)
             msa_dir = Path(data_config.msa_dir)
+
+            if data_config.trajectory_path is not None:
+                if data_config.trajectory_ccd_path is None:
+                    msg = "trajectory_ccd_path is required with trajectory_path."
+                    raise ValueError(msg)
+                trajectory = ProteinTrajectory(
+                    Path(data_config.trajectory_path),
+                    Path(data_config.trajectory_ccd_path),
+                )
+                train.append(
+                    Dataset(
+                        target_dir,
+                        msa_dir,
+                        Manifest([trajectory.record]),
+                        data_config.prob,
+                        data_config.sampler,
+                        data_config.cropper,
+                        cfg.tokenizer,
+                        cfg.featurizer,
+                        trajectory=trajectory,
+                    )
+                )
+                continue
 
             # Load manifest
             if data_config.manifest_path is not None:
@@ -588,8 +629,9 @@ class BoltzTrainingDataModule(pl.LightningDataModule):
 
         # Print dataset sizes
         for dataset in train:
-            dataset: Dataset
-            print(f"Training dataset size: {len(dataset.manifest.records)}")
+            records = dataset.manifest.records
+            size = len(records if dataset.trajectory is None else dataset.trajectory)
+            print(f"Training dataset size: {size}")
 
         for dataset in val:
             dataset: Dataset
@@ -617,8 +659,10 @@ class BoltzTrainingDataModule(pl.LightningDataModule):
             return_symmetries=cfg.return_train_symmetries,
             compute_constraint_features=cfg.compute_constraint_features,
         )
+        if cfg.overfit is not None:
+            val = [dataset for dataset in train if dataset.trajectory is None]
         self._val_set = ValidationDataset(
-            datasets=train if cfg.overfit is not None else val,
+            datasets=val,
             seed=cfg.random_seed,
             max_atoms=cfg.max_atoms,
             max_tokens=cfg.max_tokens,
@@ -663,6 +707,8 @@ class BoltzTrainingDataModule(pl.LightningDataModule):
             self._train_set,
             batch_size=self.cfg.batch_size,
             num_workers=self.cfg.num_workers,
+            persistent_workers=self.cfg.persistent_workers and self.cfg.num_workers > 0,
+            prefetch_factor=self.cfg.prefetch_factor if self.cfg.num_workers > 0 else None,
             pin_memory=self.cfg.pin_memory,
             shuffle=False,
             collate_fn=collate,

@@ -1,24 +1,143 @@
+import hashlib
+import logging
 import os
 import random
 import string
 import sys
+import traceback
+from collections.abc import Iterator
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
+from tempfile import NamedTemporaryFile
+from typing import Any, Optional, TextIO
 
 import hydra
-import omegaconf
 import pytorch_lightning as pl
 import torch
 import torch.multiprocessing
-from omegaconf import OmegaConf, listconfig
+from omegaconf import DictConfig, ListConfig, OmegaConf
 from pytorch_lightning import LightningModule
 from pytorch_lightning.callbacks.model_checkpoint import ModelCheckpoint
-from pytorch_lightning.loggers import WandbLogger
+from pytorch_lightning.loggers import TensorBoardLogger
+from pytorch_lightning.plugins.io import TorchCheckpointIO
 from pytorch_lightning.strategies import DDPStrategy
 from pytorch_lightning.utilities import rank_zero_only
 
 from boltz.data.module.training import BoltzTrainingDataModule, DataConfig
+
+if __package__:
+    from .run_layout import TRAINING_OUT, allocate_run_dir, load_training_config
+else:
+    from run_layout import TRAINING_OUT, allocate_run_dir, load_training_config
+
+RUN_DIR_ENV = "BOLTZ_TRAIN_RUN_DIR"
+
+
+def _run_dir(config_path: Path, resume: Optional[str]) -> Path:
+    reserved = os.environ.get("BOLTZ_SLURM_RUN_DIR")
+    if reserved:
+        run_dir = Path(reserved).resolve()
+        if run_dir.parent.parent != TRAINING_OUT.resolve() or not run_dir.is_dir():
+            msg = f"Invalid reserved Slurm run directory: {run_dir}"
+            raise ValueError(msg)
+        return run_dir
+
+    inherited = os.environ.get(RUN_DIR_ENV)
+    if inherited and int(os.environ.get("LOCAL_RANK", "0")) > 0:
+        return Path(inherited)
+
+    # Externally launched ranks share a FileStore. Lightning subprocesses
+    # inherit the directory from the parent instead.
+    env = os.environ
+    world_size = int(env.get("WORLD_SIZE", "1"))
+    launch = None
+    if world_size > 1 and "RANK" in env:
+        launch = (
+            env.get("TORCHELASTIC_RUN_ID"),
+            env.get("TORCHELASTIC_RESTART_COUNT"),
+            env.get("MASTER_ADDR"),
+            env.get("MASTER_PORT"),
+        )
+    elif env.get("SLURM_STEP_ID") not in (None, "batch", "extern"):
+        world_size = int(env.get("SLURM_NTASKS", "1"))
+        if world_size > 1 and "SLURM_PROCID" in env:
+            launch = (env["SLURM_JOB_ID"], env["SLURM_STEP_ID"], env.get("SLURM_RESTART_COUNT"))
+    if launch is None:
+        return allocate_run_dir(config_path, resume, TRAINING_OUT)
+
+    TRAINING_OUT.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha256(repr((config_path.resolve(), launch)).encode()).hexdigest()[:24]
+    store = torch.distributed.FileStore(str(TRAINING_OUT / f".launch-{key}"), world_size)
+    store.set_timeout(timedelta(minutes=2))
+    if rank_zero_only.rank == 0:
+        store.set("run_dir", str(allocate_run_dir(config_path, resume, TRAINING_OUT)))
+    return Path(store.get("run_dir").decode())
+
+
+class _Tee:
+    def __init__(self, stream: TextIO, log: TextIO) -> None:
+        self.stream = stream
+        self.log = log
+
+    def write(self, message: str) -> int:
+        self.log.write(message)
+        return self.stream.write(message)
+
+    def flush(self) -> None:
+        self.log.flush()
+        self.stream.flush()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.stream, name)
+
+
+@contextmanager
+def _console_log(path: Path) -> Iterator[None]:
+    with path.open("a", encoding="utf-8", buffering=1) as log:
+        streams = {sys.stdout: _Tee(sys.stdout, log), sys.stderr: _Tee(sys.stderr, log)}
+        handlers = {}
+        for name in (None, "pytorch_lightning", "lightning_fabric"):
+            for handler in logging.getLogger(name).handlers:
+                if isinstance(handler, logging.StreamHandler) and handler.stream in streams:
+                    handlers[handler] = handler.setStream(streams[handler.stream])
+        try:
+            with redirect_stdout(streams[sys.stdout]), redirect_stderr(streams[sys.stderr]):
+                yield
+        except BaseException:
+            traceback.print_exc(file=log)
+            raise
+        finally:
+            for handler, stream in handlers.items():
+                handler.setStream(stream)
+
+
+def _save_run_config(config: DictConfig, run_dir: Path) -> None:
+    path = run_dir / "run.yaml"
+    if path.exists():
+        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d_%H-%M-%S-%fZ")
+        path = run_dir / f"resume_{timestamp}.yaml"
+    with path.open("x", encoding="utf-8") as file:
+        OmegaConf.save(config, file, resolve=True)
+
+
+class _StreamingCheckpointIO(TorchCheckpointIO):
+    """Stream a managed checkpoint to disk before publishing it atomically."""
+
+    def save_checkpoint(self, checkpoint: dict[str, Any], path: str, storage_options: Any = None) -> None:
+        if storage_options is not None:
+            return super().save_checkpoint(checkpoint, path, storage_options)
+        destination = Path(path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=destination.parent, prefix=".checkpoint-", delete=False) as file:
+            temporary = Path(file.name)
+            try:
+                torch.save(checkpoint, file)
+                file.close()
+                temporary.replace(destination)
+            finally:
+                temporary.unlink(missing_ok=True)
 
 
 @dataclass
@@ -39,10 +158,10 @@ class TrainConfig:
         The resume checkpoint.
     pretrained : Optional[str]
         The pretrained model.
-    wandb : Optional[dict]
-        The wandb configuration.
     disable_checkpoint : bool
         Disable checkpoint.
+    stream_local_checkpoints : bool
+        Write local checkpoints without buffering the whole file in host memory.
     matmul_precision : Optional[str]
         The matmul precision.
     find_unused_parameters : Optional[bool]
@@ -66,8 +185,8 @@ class TrainConfig:
     trainer: Optional[dict] = None
     resume: Optional[str] = None
     pretrained: Optional[str] = None
-    wandb: Optional[dict] = None
     disable_checkpoint: bool = False
+    stream_local_checkpoints: bool = False
     matmul_precision: Optional[str] = None
     find_unused_parameters: Optional[bool] = False
     save_top_k: Optional[int] = 1
@@ -77,7 +196,7 @@ class TrainConfig:
     load_confidence_from_trunk: Optional[bool] = False
 
 
-def train(raw_config: str, args: list[str]) -> None:  # noqa: C901, PLR0912, PLR0915
+def train(raw_config: str, args: list[str]) -> None:
     """Run training.
 
     Parameters
@@ -88,13 +207,29 @@ def train(raw_config: str, args: list[str]) -> None:  # noqa: C901, PLR0912, PLR
         Any command line overrides.
 
     """
-    # Load the configuration
-    raw_config = omegaconf.OmegaConf.load(raw_config)
+    config_path = Path(raw_config)
+    config = load_training_config(config_path, args)
+    run_dir = _run_dir(config_path, config.get("resume"))
+    config.output = str(run_dir)
 
-    # Apply input arguments
-    args = omegaconf.OmegaConf.from_dotlist(args)
-    raw_config = omegaconf.OmegaConf.merge(raw_config, args)
+    inherited = os.environ.get(RUN_DIR_ENV)
+    os.environ[RUN_DIR_ENV] = str(run_dir)
+    rank = rank_zero_only.rank
+    log_name = "train.log" if rank == 0 else f"train.rank{rank}.log"
+    try:
+        with _console_log(run_dir / log_name):
+            if rank == 0:
+                print(f"Training run directory {run_dir}", flush=True)
+                _save_run_config(config, run_dir)
+            _train(config)
+    finally:
+        if inherited is None:
+            os.environ.pop(RUN_DIR_ENV, None)
+        else:
+            os.environ[RUN_DIR_ENV] = inherited
 
+
+def _train(raw_config: DictConfig) -> None:  # noqa: C901
     # Instantiate the task
     cfg = hydra.utils.instantiate(raw_config)
     cfg = TrainConfig(**cfg)
@@ -104,23 +239,15 @@ def train(raw_config: str, args: list[str]) -> None:  # noqa: C901, PLR0912, PLR
         torch.set_float32_matmul_precision(cfg.matmul_precision)
 
     # Create trainer dict
-    trainer = cfg.trainer
-    if trainer is None:
-        trainer = {}
+    trainer = dict(cfg.trainer or {})
+    trainer.setdefault("reload_dataloaders_every_n_epochs", 1)
+    if cfg.stream_local_checkpoints:
+        plugins = trainer.get("plugins")
+        if not isinstance(plugins, (list, ListConfig)):
+            plugins = [] if plugins is None else [plugins]
+        trainer["plugins"] = [*plugins, _StreamingCheckpointIO()]
 
-    # Flip some arguments in debug mode
     devices = trainer.get("devices", 1)
-
-    wandb = cfg.wandb
-    if cfg.debug:
-        if isinstance(devices, int):
-            devices = 1
-        elif isinstance(devices, (list, listconfig.ListConfig)):
-            devices = [devices[0]]
-        trainer["devices"] = devices
-        cfg.data.num_workers = 0
-        if wandb:
-            wandb = None
 
     # Create objects
     data_config = DataConfig(**cfg.data)
@@ -161,6 +288,7 @@ def train(raw_config: str, args: list[str]) -> None:  # noqa: C901, PLR0912, PLR
         model_module = type(model_module).load_from_checkpoint(
             file_path, map_location="cpu", strict=False, **(model_module.hparams)
         )
+        cfg.model = model_module
 
         if cfg.load_confidence_from_trunk:
             os.remove(file_path)
@@ -170,6 +298,7 @@ def train(raw_config: str, args: list[str]) -> None:  # noqa: C901, PLR0912, PLR
     dirpath = cfg.output
     if not cfg.disable_checkpoint:
         mc = ModelCheckpoint(
+            dirpath=Path(dirpath) / "checkpoints",
             monitor="val/lddt",
             save_top_k=cfg.save_top_k,
             save_last=True,
@@ -178,33 +307,12 @@ def train(raw_config: str, args: list[str]) -> None:  # noqa: C901, PLR0912, PLR
         )
         callbacks = [mc]
 
-    # Create wandb logger
-    loggers = []
-    if wandb:
-        wdb_logger = WandbLogger(
-            name=wandb["name"],
-            group=wandb["name"],
-            save_dir=cfg.output,
-            project=wandb["project"],
-            entity=wandb["entity"],
-            log_model=False,
-        )
-        loggers.append(wdb_logger)
-        # Save the config to wandb
-
-        @rank_zero_only
-        def save_config_to_wandb() -> None:
-            config_out = Path(wdb_logger.experiment.dir) / "run.yaml"
-            with Path.open(config_out, "w") as f:
-                OmegaConf.save(raw_config, f)
-            wdb_logger.experiment.save(str(config_out))
-
-        save_config_to_wandb()
+    logger = TensorBoardLogger(save_dir=dirpath, name="tensorboard", version="")
 
     # Set up trainer
     strategy = "auto"
-    if (isinstance(devices, int) and devices > 1) or (
-        isinstance(devices, (list, listconfig.ListConfig)) and len(devices) > 1
+    if trainer.get("num_nodes", 1) > 1 or (isinstance(devices, int) and devices > 1) or (
+        isinstance(devices, (list, ListConfig)) and len(devices) > 1
     ):
         strategy = DDPStrategy(find_unused_parameters=cfg.find_unused_parameters)
 
@@ -212,9 +320,8 @@ def train(raw_config: str, args: list[str]) -> None:  # noqa: C901, PLR0912, PLR
         default_root_dir=str(dirpath),
         strategy=strategy,
         callbacks=callbacks,
-        logger=loggers,
+        logger=logger,
         enable_checkpointing=not cfg.disable_checkpoint,
-        reload_dataloaders_every_n_epochs=1,
         **trainer,
     )
 

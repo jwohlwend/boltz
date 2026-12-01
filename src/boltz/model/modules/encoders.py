@@ -553,6 +553,7 @@ class AtomAttentionDecoder(Module):
         atom_decoder_depth=3,
         atom_decoder_heads=4,
         activation_checkpointing=False,
+        use_energy_head=False,
     ):
         """Initialize the atom attention decoder.
 
@@ -574,6 +575,8 @@ class AtomAttentionDecoder(Module):
             The number of transformer heads, by default 4.
         activation_checkpointing : bool, optional
             Whether to use activation checkpointing, by default False.
+        use_energy_head : bool, optional
+            Whether to predict a scalar energy from the final atom embeddings.
 
         """
         super().__init__()
@@ -597,6 +600,14 @@ class AtomAttentionDecoder(Module):
         )
         init.final_init_(self.atom_feat_to_atom_pos_update[1].weight)
 
+        self.energy_head = None
+        if use_energy_head:
+            self.energy_head = nn.Sequential(
+                nn.Linear(atom_s, 2 * atom_s),
+                nn.SiLU(),
+                LinearNoBias(2 * atom_s, 1),
+            )
+
     def forward(
         self,
         a,
@@ -607,6 +618,7 @@ class AtomAttentionDecoder(Module):
         to_keys,
         multiplicity=1,
         model_cache=None,
+        return_energy=False,
     ):
         atom_mask = feats["atom_pad_mask"]
         atom_mask = atom_mask.repeat_interleave(multiplicity, 0)
@@ -635,5 +647,10 @@ class AtomAttentionDecoder(Module):
             model_cache=layer_cache,
         )
 
-        r_update = self.atom_feat_to_atom_pos_update(q)
-        return r_update
+        if return_energy:
+            if self.energy_head is None:
+                raise ValueError("Enable score_model_args.use_energy_head to predict energy.")
+            atom_energy = self.energy_head(q).squeeze(-1)
+            return atom_energy.masked_fill(~atom_mask.bool(), 0).sum(dim=-1)
+
+        return self.atom_feat_to_atom_pos_update(q)

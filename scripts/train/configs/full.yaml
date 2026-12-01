@@ -1,19 +1,12 @@
 trainer:
   accelerator: gpu
   devices: 1
+  num_nodes: 1
   precision: 32
   gradient_clip_val: 10.0
   max_epochs: -1
   accumulate_grad_batches: 128    # to adjust depending on the number of devices
 
-# Optional set wandb here
-# wandb:
-#   name: boltz
-#   project: boltz
-#   entity: boltz
-
-
-output: SET_PATH_HERE
 pretrained: PATH_TO_CHECKPOINT_FILE
 resume: null
 disable_checkpoint: false

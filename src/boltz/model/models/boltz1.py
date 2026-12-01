@@ -1,5 +1,7 @@
 import gc
 import random
+from collections.abc import Iterable
+from math import gcd
 from typing import Any, Optional
 
 import torch
@@ -16,6 +18,7 @@ from boltz.data.feature.symmetry import (
 )
 from boltz.model.loss.confidence import confidence_loss
 from boltz.model.loss.distogram import distogram_loss
+from boltz.model.loss.ggf import HarmonicGGFLoss
 from boltz.model.loss.validation import (
     compute_pae_mae,
     compute_pde_mae,
@@ -77,6 +80,7 @@ class Boltz1(LightningModule):
         predict_args: Optional[dict[str, Any]] = None,
         steering_args: Optional[dict[str, Any]] = None,
         use_kernels: bool = False,
+        ggf_loss_args: Optional[dict[str, Any]] = None,
     ) -> None:
         super().__init__()
 
@@ -137,6 +141,14 @@ class Boltz1(LightningModule):
         self.training_args = training_args
         self.validation_args = validation_args
         self.diffusion_loss_args = diffusion_loss_args
+        self.ggf_loss = None
+        if ggf_loss_args is not None:
+            if not structure_prediction_training or not score_model_args.get(
+                "use_energy_head", False
+            ):
+                msg = "GGF requires structure_prediction_training and use_energy_head."
+                raise ValueError(msg)
+            self.ggf_loss = HarmonicGGFLoss(**ggf_loss_args)
         self.predict_args = predict_args
         self.steering_args = steering_args
 
@@ -260,6 +272,21 @@ class Boltz1(LightningModule):
             for name, param in self.named_parameters():
                 if name.split(".")[0] != "confidence_module":
                     param.requires_grad = False
+        if self.ggf_loss is not None:
+            for name, module in self.named_children():
+                if name != "structure_module":
+                    module.requires_grad_(False)
+            decoder = self.structure_module.score_model.atom_attention_decoder
+            decoder.atom_feat_to_atom_pos_update.requires_grad_(False)
+            self.train()
+
+    def train(self, mode: bool = True) -> "Boltz1":
+        super().train(mode)
+        if mode and self.ggf_loss is not None:
+            for name, module in self.named_children():
+                if name != "structure_module":
+                    module.eval()
+        return self
 
     def setup(self, stage: str) -> None:
         """Set the model for training, validation and inference."""
@@ -278,13 +305,23 @@ class Boltz1(LightningModule):
         diffusion_samples: int = 1,
         max_parallel_samples: Optional[int] = None,
         run_confidence_sequentially: bool = False,
+        ca_coords: Optional[Tensor] = None,
+        sigma: Optional[Tensor | float] = None,
     ) -> dict[str, Tensor]:
+        """Predict a structure or evaluate energy at supplied Cα coordinates.
+
+        For energy prediction, pass one Cα per active protein token in
+        `ca_coords` with shape (batch * diffusion_samples, tokens, 3).
+        Pass a shared or per-sample noise level in `sigma`.
+        """
+        if (ca_coords is None) != (sigma is None):
+            raise ValueError("Provide both ca_coords and sigma for energy prediction.")
+
         dict_out = {}
 
         # Compute input embeddings
-        with torch.set_grad_enabled(
-            self.training and self.structure_prediction_training
-        ):
+        train_trunk = self.training and self.ggf_loss is None
+        with torch.set_grad_enabled(train_trunk and self.structure_prediction_training):
             s_inputs = self.input_embedder(feats)
 
             # Initialize the sequence and pairwise embeddings
@@ -306,10 +343,10 @@ class Boltz1(LightningModule):
             pair_mask = mask[:, :, None] * mask[:, None, :]
 
             for i in range(recycling_steps + 1):
-                with torch.set_grad_enabled(self.training and (i == recycling_steps)):
+                with torch.set_grad_enabled(train_trunk and (i == recycling_steps)):
                     # Fixes an issue with unused parameters in autocast
                     if (
-                        self.training
+                        train_trunk
                         and (i == recycling_steps)
                         and torch.is_autocast_enabled()
                     ):
@@ -339,11 +376,25 @@ class Boltz1(LightningModule):
                         use_kernels=self.use_kernels,
                     )
 
-            pdistogram = self.distogram_module(z)
-            dict_out = {
-                "pdistogram": pdistogram,
-                "s": s,
-                "z": z,
+            if ca_coords is None:
+                dict_out = {
+                    "pdistogram": self.distogram_module(z),
+                    "s": s,
+                    "z": z,
+                }
+
+        if ca_coords is not None:
+            return {
+                "energy": self.structure_module.forward_energy(
+                    ca_coords=ca_coords,
+                    sigma=sigma,
+                    s_trunk=s,
+                    z_trunk=z,
+                    s_inputs=s_inputs,
+                    feats=feats,
+                    relative_position_encoding=relative_position_encoding,
+                    multiplicity=diffusion_samples,
+                )
             }
 
         # Compute structure module
@@ -455,9 +506,69 @@ class Boltz1(LightningModule):
 
         return true_coords, rmsds, best_rmsds, true_coords_resolved_mask
 
+    def _ggf_conditioning(self, batch: dict[str, Tensor], multiplicity: int) -> dict:
+        if multiplicity == 1:
+            return batch
+
+        # Reference pose augmentation may vary. All other conditioning must agree
+        # before sharing one reference pose within each group of conformations.
+        condition_keys = (
+            "res_type", "profile", "deletion_mean", "pocket_feature", "token_bonds",
+            "token_pad_mask", "token_index", "residue_index", "asym_id", "entity_id",
+            "sym_id", "cyclic_period", "mol_type", "msa", "msa_mask", "msa_paired",
+            "deletion_value", "has_deletion", "atom_pad_mask", "atom_to_token",
+            "ref_atom_name_chars", "ref_element", "ref_charge", "ref_space_uid",
+        )
+        agree = []
+        for key in condition_keys:
+            groups = batch[key].unflatten(0, (-1, multiplicity))
+            agree.append((groups == groups[:, :1]).all())
+        if not torch.stack(agree).all():
+            msg = "GGF conditioning groups require matching sequence and atom features."
+            raise ValueError(msg)
+        return {key: value[::multiplicity] for key, value in batch.items()}
+
+    def _compute_ggf_loss(self, batch: dict[str, Tensor], recycling_steps: int) -> Tensor:
+        coords = batch["coords"][:, 0].float()
+        ca_mapping = batch["r_set_to_rep_atom"].to(coords)
+        token_mask = batch["token_pad_mask"].bool()
+        if (
+            ca_mapping.shape[:2] != token_mask.shape
+            or not token_mask.all()
+            or not (ca_mapping.sum(dim=-1) == 1).all()
+        ):
+            msg = "GGF requires an unpadded batch with one resolved Cα per token."
+            raise ValueError(msg)
+        # Keep the finite differences in the analytic harmonic target in FP32.
+        with torch.autocast(device_type=coords.device.type, enabled=False):
+            clean_ca = torch.bmm(ca_mapping, coords)
+            query, target = self.ggf_loss.noising_and_target(clean_ca)
+        query.requires_grad_(True)
+        group_size = getattr(self.training_args, "ggf_conditioning_group_size", 1)
+        if type(group_size) is not int or group_size < 1:
+            msg = "ggf_conditioning_group_size must be a positive integer."
+            raise ValueError(msg)
+        multiplicity = gcd(group_size, len(query))
+        energy = self(
+            self._ggf_conditioning(batch, multiplicity),
+            recycling_steps=recycling_steps,
+            ca_coords=query - query.mean(dim=1, keepdim=True),
+            sigma=self.ggf_loss.conditioning_sigma,
+            diffusion_samples=multiplicity,
+        )["energy"]
+        (score,) = torch.autograd.grad(-energy.sum(), query, create_graph=True)
+        return self.ggf_loss(score.float(), target)
+
     def training_step(self, batch: dict[str, Tensor], batch_idx: int) -> Tensor:
         # Sample recycling steps
         recycling_steps = random.randint(0, self.training_args.recycling_steps)
+
+        if self.ggf_loss is not None:
+            loss = self._compute_ggf_loss(batch, recycling_steps)
+            self.log("train/ggf_loss", loss)
+            self.log("train/loss", loss)
+            self.training_log()
+            return loss
 
         # Compute the forward pass
         out = self(
@@ -540,8 +651,10 @@ class Boltz1(LightningModule):
         return loss
 
     def training_log(self):
-        self.log("train/grad_norm", self.gradient_norm(self), prog_bar=False)
-        self.log("train/param_norm", self.parameter_norm(self), prog_bar=False)
+        grad_norm = self.gradient_norm(self)
+        param_norm = self.parameter_norm(self)
+        self.log("train/grad_norm", grad_norm, prog_bar=False)
+        self.log("train/param_norm", param_norm, prog_bar=False)
 
         lr = self.trainer.optimizers[0].param_groups[0]["lr"]
         self.log("lr", lr, prog_bar=False)
@@ -568,16 +681,12 @@ class Boltz1(LightningModule):
             prog_bar=False,
         )
 
-        self.log(
-            "train/grad_norm_structure_module",
-            self.gradient_norm(self.structure_module),
-            prog_bar=False,
-        )
-        self.log(
-            "train/param_norm_structure_module",
-            self.parameter_norm(self.structure_module),
-            prog_bar=False,
-        )
+        # Only the structure module has trainable parameters during GGF.
+        if self.ggf_loss is None:
+            grad_norm = self.gradient_norm(self.structure_module)
+            param_norm = self.parameter_norm(self.structure_module)
+        self.log("train/grad_norm_structure_module", grad_norm, prog_bar=False)
+        self.log("train/param_norm_structure_module", param_norm, prog_bar=False)
 
         if self.confidence_prediction:
             self.log(
@@ -602,18 +711,20 @@ class Boltz1(LightningModule):
         for k, v in self.train_confidence_loss_dict_logger.items():
             self.log(f"train/{k}", v, prog_bar=False, on_step=False, on_epoch=True)
 
-    def gradient_norm(self, module) -> float:
-        # Only compute over parameters that are being trained
-        parameters = filter(lambda p: p.requires_grad, module.parameters())
-        parameters = filter(lambda p: p.grad is not None, parameters)
-        norm = torch.tensor([p.grad.norm(p=2) ** 2 for p in parameters]).sum().sqrt()
-        return norm
+    @torch.no_grad()
+    def _combined_norm(self, tensors: Iterable[Tensor]) -> Tensor:
+        squared_norms = [tensor.norm(p=2) ** 2 for tensor in tensors]
+        if not squared_norms:
+            return torch.zeros((), device=self.device)
+        return torch.stack(squared_norms).sum().sqrt()
 
-    def parameter_norm(self, module) -> float:
-        # Only compute over parameters that are being trained
-        parameters = filter(lambda p: p.requires_grad, module.parameters())
-        norm = torch.tensor([p.norm(p=2) ** 2 for p in parameters]).sum().sqrt()
-        return norm
+    def gradient_norm(self, module: nn.Module) -> Tensor:
+        return self._combined_norm(
+            p.grad for p in module.parameters() if p.requires_grad and p.grad is not None
+        )
+
+    def parameter_norm(self, module: nn.Module) -> Tensor:
+        return self._combined_norm(p for p in module.parameters() if p.requires_grad)
 
     def validation_step(self, batch: dict[str, Tensor], batch_idx: int):
         # Compute the forward pass
@@ -1218,11 +1329,32 @@ class Boltz1(LightningModule):
                 if p.requires_grad
             ]
 
+        energy_head_lr = getattr(self.training_args, "energy_head_lr", None)
+        if energy_head_lr is not None:
+            if self.training_args.lr_scheduler == "af3":
+                msg = "A separate energy_head_lr requires constant learning rates."
+                raise ValueError(msg)
+            if not 0 <= energy_head_lr < float("inf"):
+                msg = "energy_head_lr must be finite and nonnegative."
+                raise ValueError(msg)
+            head = self.structure_module.score_model.atom_attention_decoder.energy_head
+            head_ids = {id(p) for p in head.parameters()} if head is not None else set()
+            head_parameters = [p for p in parameters if id(p) in head_ids]
+            if not head_parameters:
+                msg = "energy_head_lr requires a trainable energy head."
+                raise ValueError(msg)
+            parameters = [
+                {"params": [p for p in parameters if id(p) not in head_ids]},
+                {"params": head_parameters, "lr": energy_head_lr},
+            ]
+
+        fused_adam = getattr(self.training_args, "fused_adam", False)
         optimizer = torch.optim.Adam(
             parameters,
             betas=(self.training_args.adam_beta_1, self.training_args.adam_beta_2),
             eps=self.training_args.adam_eps,
             lr=self.training_args.base_lr,
+            fused=True if fused_adam and self.device.type == "cuda" else None,
         )
         if self.training_args.lr_scheduler == "af3":
             scheduler = AlphaFoldLRScheduler(
