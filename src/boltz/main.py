@@ -809,6 +809,7 @@ def process_inputs(
 
 
 @click.group()
+@click.version_option(package_name="boltz")
 def cli() -> None:
     """Boltz."""
     return
