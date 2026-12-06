@@ -743,6 +743,7 @@ class AtomDiffusion(Module):
             sigmas = self.noise_distribution(batch_size * multiplicity)
         padded_sigmas = rearrange(sigmas, "b -> b 1 1")
 
+        feats = feats.copy()
         atom_coords = feats["coords"]
         B, N, L = atom_coords.shape[0:3]
         atom_coords = atom_coords.reshape(B * N, L, 3)
@@ -848,9 +849,15 @@ class AtomDiffusion(Module):
         # proposed auxiliary smooth lddt loss
         lddt_loss = self.zero
         if add_smooth_lddt_loss:
+            # Recreate the diffusion layout without replacing the caller's
+            # original batch coordinates used by confidence supervision.
+            atom_coords = feats["coords"]
+            batch_size, num_ensemble, num_atoms = atom_coords.shape[:3]
+            atom_coords = atom_coords.reshape(batch_size * num_ensemble, num_atoms, 3)
+            atom_coords = atom_coords.repeat_interleave(multiplicity // num_ensemble, 0)
             lddt_loss = smooth_lddt_loss(
                 denoised_atom_coords,
-                feats["coords"],
+                atom_coords,
                 torch.eq(atom_type, const.chain_type_ids["DNA"]).float()
                 + torch.eq(atom_type, const.chain_type_ids["RNA"]).float(),
                 coords_mask=feats["atom_resolved_mask"],
