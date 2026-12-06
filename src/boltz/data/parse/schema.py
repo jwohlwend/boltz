@@ -1271,6 +1271,8 @@ def parse_boltz_schema(  # noqa: C901, PLR0915, PLR0912
                     print("WARNING: the ligand used for affinity calculation is larger than 56 heavy-atoms, "
                           "which was the maximum during training, therefore the affinity output might be inaccurate.")
 
+            if affinity:
+                mol_no_h.UpdatePropertyCache(strict=False)
             affinity_mw = AllChem.Descriptors.MolWt(mol_no_h) if affinity else None
             extra_mols[f"LIG{ligand_id}"] = mol_no_h
             residue = parse_ccd_residue(
