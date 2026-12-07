@@ -115,3 +115,7 @@ In addition if you use the automatic MSA generation, please cite:
   year={2022},
 }
 ```
+
+## Related MCP resources
+
+- [ChEMBL Pharma Molecules MCP](https://mcpstamp.com/free-servers/chembl-pharma-molecules-mcp/) gives MCP clients zero-key access to ChEMBL small-molecule structures, targets, and bioactivity assays.
