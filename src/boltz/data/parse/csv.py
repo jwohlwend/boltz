@@ -8,6 +8,29 @@ from boltz.data import const
 from boltz.data.types import MSA, MSADeletion, MSAResidue, MSASequence
 
 
+_KEY_NA_VALUES = [
+    "",
+    "#N/A",
+    "#N/A N/A",
+    "#NA",
+    "-1.#IND",
+    "-1.#QNAN",
+    "-NaN",
+    "-nan",
+    "1.#IND",
+    "1.#QNAN",
+    "<NA>",
+    "N/A",
+    "NA",
+    "NULL",
+    "NaN",
+    "None",
+    "n/a",
+    "nan",
+    "null",
+]
+
+
 def parse_csv(
     path: Path,
     max_seqs: Optional[int] = None,
@@ -28,7 +51,15 @@ def parse_csv(
 
     """
     # Read file
-    data = pd.read_csv(path)
+    # Keep sequence text as written ("NA" and "NULL" are valid residue
+    # strings) and apply pandas' default missing-value handling to the key
+    # column only. Newer pandas applies na_values after converters.
+    data = pd.read_csv(
+        path,
+        converters={"sequence": str},
+        keep_default_na=False,
+        na_values={"key": _KEY_NA_VALUES},
+    )
 
     # Check columns
     if tuple(sorted(data.columns)) != ("key", "sequence"):
