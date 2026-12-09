@@ -41,6 +41,17 @@ def test_numeric_and_missing_keys(tmp_path: Path) -> None:
     assert actual.sequences["taxonomy"].tolist() == [123, -1, -1, -1]
 
 
+@pytest.mark.parametrize("marker", ["NA", "NULL", "NaN", "nan"])
+def test_na_marker_is_missing_only_in_key(tmp_path: Path, marker: str) -> None:
+    """Keep quoted sequence text even when the same text marks a missing key."""
+    path = tmp_path / "msa.csv"
+    path.write_text(f'key,sequence\n123,ACD\n"{marker}","{marker}"\n456,EFG\n')
+
+    actual = parse_csv(path)
+
+    assert actual.sequences["taxonomy"].tolist() == [123, -1, 456]
+
+
 def test_duplicate_sequences_and_limit(tmp_path: Path) -> None:
     """Retain the existing deduplication and sequence-limit behavior."""
     path = tmp_path / "msa.csv"
