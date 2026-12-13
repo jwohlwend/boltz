@@ -146,7 +146,7 @@ class TriangleAttention(nn.Module):
 
         # [*, I, 1, 1, J]
         mask = mask[..., :, None, None, :]
-        mask_bias = self.inf * (mask - 1)
+        mask_bias = None if use_kernels else self.inf * (mask - 1)
 
         # [*, H, I, J]
         triangle_bias = permute_final_dims(self.linear(x), (2, 0, 1))
