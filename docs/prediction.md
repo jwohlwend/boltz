@@ -162,7 +162,7 @@ Examples of common options include:
 | `--max_msa_seqs`          | `INTEGER`       | `8192` |The maximum number of MSA sequences to use for prediction.                                                                                                                             |
 | `--subsample_msa`          | `FLAG`       | `False` | Whether to subsample the MSA.                                                                                                                             |
 | `--num_subsampled_msa`          | `INTEGER`       | `1024` | The number of MSA sequences to subsample.                                                                                                                             |
-| `--no_kernels`          | `FLAG`       | `False` | Whether to not use trifast kernels for triangular updates..                                                                                                                             |
+| `--no_kernels`          | `FLAG`       | `False` | Whether to disable cuEquivariance kernels for triangular updates.                                                                                                                             |
 | `--override`             | `FLAG`          | `False`                     | Whether to override existing predictions if found.                                                                                                                                  |
 | `--use_msa_server`       | `FLAG`          | `False`                     | Whether to use the msa server to generate msa's.                                                                                                                                    |
 | `--msa_server_url`       | str             | `https://api.colabfold.com` | MSA server url. Used only if --use_msa_server is set.                                                                                                                               |
@@ -345,3 +345,5 @@ N[C@@H](Cc1ccc(O)cc1)C(=O)O
 ## Troubleshooting
 
  - When running on old NVIDIA GPUs, you may encounter an error related to the `cuequivariance` library. In this case, you should run the model with the `--no_kernels` flag, which will disable the use of the `cuequivariance` library and allow the model to run without it. This may result in slightly lower performance, but it will allow you to run the model on older hardware.
+
+For version-specific kernel requirements and a reproducible operator probe, see [triangle kernel diagnostics](triangle-kernels.md).
