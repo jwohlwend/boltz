@@ -312,7 +312,7 @@ class Attention(nn.Module):
         q_x: torch.Tensor,
         kv_x: torch.Tensor,
         tri_bias: torch.Tensor,
-        mask_bias: torch.Tensor,
+        mask_bias: Optional[torch.Tensor],
         mask: torch.Tensor,
         use_kernels: bool = False,
     ) -> torch.Tensor:
@@ -326,8 +326,8 @@ class Attention(nn.Module):
             [*, K, C_k] key data
         tri_bias : torch.Tensor
             [*, H, Q, K] triangular bias
-        mask_bias : torch.Tensor
-            [*, H, Q, K] mask bias
+        mask_bias : torch.Tensor, optional
+            [*, H, Q, K] mask bias; unused when use_kernels=True
         mask : torch.Tensor
             [*, Q, K] mask
         use_kernels : bool, default=False
