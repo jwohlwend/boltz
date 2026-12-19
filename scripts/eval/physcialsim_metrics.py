@@ -82,12 +82,9 @@ def check_ligand_stereochemistry(structure, constraints):
     chiral_atom_ref_mask = chiral_atom_constraints["is_reference"]
     chiral_atom_index = chiral_atom_index[:, chiral_atom_ref_mask]
     true_chiral_atom_orientations = true_chiral_atom_orientations[chiral_atom_ref_mask]
-    pred_chiral_atom_orientations = (
-        compute_torsion_angles(coords, chiral_atom_index) > 0
-    )
-    chiral_atom_violations = (
-        pred_chiral_atom_orientations != true_chiral_atom_orientations
-    )
+    chiral_atom_angles = compute_torsion_angles(coords, chiral_atom_index)
+    expected_chiral_signs = np.where(true_chiral_atom_orientations, 1, -1)
+    chiral_atom_violations = np.sign(chiral_atom_angles) != expected_chiral_signs
 
     stereo_bond_index = stereo_bond_constraints["atom_idxs"].T
     true_stereo_bond_orientations = stereo_bond_constraints["is_e"]
