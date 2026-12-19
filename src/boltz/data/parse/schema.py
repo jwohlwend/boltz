@@ -1,7 +1,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 
 import click
 import numpy as np
@@ -927,15 +927,81 @@ def parse_polymer(
 
 
 def token_spec_to_ids(
-    chain_name, residue_index_or_atom_name, chain_to_idx, atom_idx_map, chains
-):
-    if chains[chain_name].type == const.chain_type_ids["NONPOLYMER"]:
+    chain_name: str,
+    residue_index_or_atom_name: Union[int, str],
+    chain_to_idx: Mapping[str, int],
+    atom_idx_map: Mapping[tuple[str, int, str], tuple[int, int, int]],
+    chains: Mapping[str, ParsedChain],
+) -> tuple[int, int]:
+    """Resolve a constraint token spec to internal ``(chain_idx, token_id)``.
+
+    Parameters
+    ----------
+    chain_name : str
+        The chain identifier.
+    residue_index_or_atom_name : int or str
+        The 1-based residue index for polymer chains, or the atom name for
+        non-polymer chains.
+    chain_to_idx : Mapping[str, int]
+        Mapping from chain name to numeric chain index.
+    atom_idx_map : Mapping[tuple[str, int, str], tuple[int, int, int]]
+        Mapping from ``(chain_name, residue_idx, atom_name)`` to
+        ``(asym_id, res_idx, atom_idx)``.
+    chains : Mapping[str, ParsedChain]
+        Mapping from chain name to parsed chain object.
+
+    Returns
+    -------
+    tuple[int, int]
+        ``(chain_idx, atom_idx)`` for non-polymer chains or
+        ``(chain_idx, residue_idx)`` (0-based) for polymer chains.
+
+    Raises
+    ------
+    ValueError
+        If the chain is unknown, the non-polymer atom is not found, or the
+        polymer residue index is out of range.
+    TypeError
+        If the polymer residue index is not an integer.
+
+    """
+    if chain_name not in chains:
+        msg = f"Chain {chain_name!r} not found in the input!"
+        raise ValueError(msg)
+
+    chain = chains[chain_name]
+    if chain.type == const.chain_type_ids["NONPOLYMER"]:
         # Non-polymer chains are indexed by atom name
-        _, _, atom_idx = atom_idx_map[(chain_name, 0, residue_index_or_atom_name)]
+        key = (chain_name, 0, residue_index_or_atom_name)
+        if key not in atom_idx_map:
+            msg = (
+                f"Atom {residue_index_or_atom_name!r} not found in "
+                f"non-polymer chain {chain_name!r}!"
+            )
+            raise ValueError(msg)
+        _, _, atom_idx = atom_idx_map[key]
         return (chain_to_idx[chain_name], atom_idx)
-    else:
-        # Polymer chains are indexed by residue index
-        return chain_to_idx[chain_name], residue_index_or_atom_name - 1
+
+    # Polymer chains are indexed by 1-based residue index
+    if isinstance(residue_index_or_atom_name, bool) or not isinstance(
+        residue_index_or_atom_name, (int, np.integer)
+    ):
+        msg = (
+            f"Invalid residue index {residue_index_or_atom_name!r} for polymer "
+            f"chain {chain_name!r}: expected a 1-based integer index!"
+        )
+        raise TypeError(msg)
+
+    residue_index = int(residue_index_or_atom_name)
+    num_residues = len(chain.residues)
+    if residue_index < 1 or residue_index > num_residues:
+        msg = (
+            f"Residue index {residue_index} is out of range for chain "
+            f"{chain_name!r} (length {num_residues}; expected 1..{num_residues})!"
+        )
+        raise ValueError(msg)
+
+    return chain_to_idx[chain_name], residue_index - 1
 
 
 def parse_boltz_schema(  # noqa: C901, PLR0915, PLR0912
