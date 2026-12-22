@@ -477,7 +477,14 @@ def get_chain_symmetries(cropped, max_n_symmetries=100):
     # filter for all chains getting a different assignment
     combinations = [c for c in combinations if all_different_after_swap(c)]
 
-    if len(combinations) > max_n_symmetries:
+    if swaps and max_n_symmetries > 0:
+        identity = tuple(next(swap for swap in options if swap[-2] == swap[-1]) for options in swaps)
+        if identity not in combinations:
+            combinations.insert(0, identity)
+        if len(combinations) > max_n_symmetries:
+            alternatives = [item for item in combinations if item != identity]
+            combinations = [identity] + random.sample(alternatives, max_n_symmetries - 1)
+    elif len(combinations) > max_n_symmetries:
         combinations = random.sample(combinations, max_n_symmetries)
 
     if len(combinations) == 0:
