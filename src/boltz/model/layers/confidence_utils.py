@@ -4,6 +4,23 @@ from torch import nn
 from boltz.data import const
 
 
+def resolved_by_sample(feats, resolved_mask, batch_size, multiplicity):
+    if resolved_mask is None:
+        return feats["atom_resolved_mask"][:, None, :].expand(-1, multiplicity, -1)
+    return resolved_mask.reshape(batch_size, multiplicity, -1)
+
+
+def matched_frame_masks(feats, resolved_mask, frames_idx):
+    batch_size, multiplicity = frames_idx.shape[:2]
+    resolved = resolved_mask.reshape(batch_size, multiplicity, -1)
+    batch = torch.arange(batch_size, device=frames_idx.device)[:, None, None, None]
+    sample = torch.arange(multiplicity, device=frames_idx.device)[None, :, None, None]
+    atoms = resolved[batch, sample, frames_idx]
+    token = torch.arange(frames_idx.shape[-2], device=frames_idx.device)[None, None, :]
+    owner = feats["atom_to_token"][batch[..., 0], frames_idx[..., 1], token]
+    return atoms.prod(dim=-1) * owner, atoms[..., 1] * owner
+
+
 def compute_collinear_mask(v1, v2):
     norm1 = torch.norm(v1, dim=1, keepdim=True)
     norm2 = torch.norm(v2, dim=1, keepdim=True)
@@ -68,19 +85,22 @@ def compute_frame_pred(
                 resolved_pair[resolved_pair == 1] = torch.inf
                 indices = torch.sort(dist_mat + resolved_pair, axis=2).indices
             else:
-                if resolved_mask is None:
-                    resolved_mask = feats["atom_resolved_mask"]
+                per_sample = resolved_by_sample(feats, resolved_mask, B // multiplicity, multiplicity)
+                chain_resolved = per_sample[i, :, mask_chain_atom.bool()]
                 resolved_pair = 1 - (
-                    resolved_mask[i][mask_chain_atom.bool()][None, :]
-                    * resolved_mask[i][mask_chain_atom.bool()][:, None]
+                    chain_resolved[:, None, :] * chain_resolved[:, :, None]
                 ).to(torch.float32)
                 resolved_pair[resolved_pair == 1] = torch.inf
                 indices = torch.sort(dist_mat + resolved_pair, axis=2).indices
+            center_index = indices[:, :, 0:1]
+            if not inference:
+                own_index = torch.arange(num_atoms, device=indices.device)[None, :, None]
+                center_index = torch.where(chain_resolved[:, :, None].bool(), center_index, own_index)
             frames = (
                 torch.cat(
                     [
                         indices[:, :, 1:2],
-                        indices[:, :, 0:1],
+                        center_index,
                         indices[:, :, 2:3],
                     ],
                     dim=2,
