@@ -363,6 +363,11 @@ def tokenize_structure(  # noqa: C901, PLR0915
     for bond in struct.bonds:
         if bond["atom_1"] not in atom_to_token or bond["atom_2"] not in atom_to_token:
             continue
+        if (
+            atom_to_token[bond["atom_1"]] == atom_to_token[bond["atom_2"]]
+            and bond["type"] != const.bond_type_ids["COVALENT"]
+        ):
+            continue
         token_bond = (
             atom_to_token[bond["atom_1"]],
             atom_to_token[bond["atom_2"]],
