@@ -2,7 +2,7 @@ import torch
 from torch import nn
 
 from boltz.data import const
-from boltz.model.layers.confidence_utils import compute_frame_pred, tm_function
+from boltz.model.layers.confidence_utils import compute_frame_pred, matched_frame_masks, tm_function
 
 
 def confidence_loss(
@@ -362,7 +362,6 @@ def get_target_pae(
     with torch.cuda.amp.autocast(enabled=False):
         # Retrieve frames and resolved masks
         frames_idx_original = feats["frames_idx"]
-        mask_frame_true = feats["frame_resolved_mask"]
 
         # Adjust the frames for nonpolymers after symmetry correction!
         # NOTE: frames of polymers do not change under symmetry!
@@ -390,7 +389,8 @@ def get_target_pae(
 
         # Compute pred frames and mask
         frames_idx_pred, mask_collinear_pred = compute_frame_pred(
-            pred_atom_coords, frames_idx_original, feats, multiplicity
+            pred_atom_coords, frames_idx_original, feats, multiplicity,
+            resolved_mask=true_coords_resolved_mask,
         )
         frame_pred_atom_a, frame_pred_atom_b, frame_pred_atom_c = (
             frames_idx_pred[:, :, :, 0],
@@ -411,15 +411,12 @@ def get_target_pae(
         )
 
         # Compute mask for the pae loss
-        b_true_resolved_mask = true_coords_resolved_mask[
-            torch.arange(B // multiplicity)[:, None, None].to(
-                pred_coords_transformed.device
-            ),
-            frame_true_atom_b,
-        ]
+        mask_frame_true, b_true_resolved_mask = matched_frame_masks(
+            feats, true_coords_resolved_mask, frames_idx_true
+        )
 
         pair_mask = (
-            mask_frame_true[:, None, :, None]  # if true frame is invalid
+            mask_frame_true[:, :, :, None]  # if true frame is invalid
             * mask_collinear_true[:, :, :, None]  # if true frame is invalid
             * mask_collinear_pred[:, :, :, None]  # if pred frame is invalid
             * b_true_resolved_mask[:, :, None, :]  # If atom j is not resolved
@@ -493,9 +490,7 @@ def pae_loss(
             * torch.nn.functional.log_softmax(relative_pred_pae, dim=-1),
             dim=-1,
         )
-        rel_mask = pair_mask.view(B // multiplicity, multiplicity, 1, N, N).repeat(
-            1, 1, multiplicity, 1, 1
-        )
+        rel_mask = pair_mask[:, :, None] * pair_mask[:, None, :]
         rel_loss = torch.sum(rel_errors * rel_mask, dim=(-2, -1)) / (
             1e-7 + torch.sum(rel_mask, dim=(-2, -1))
         )

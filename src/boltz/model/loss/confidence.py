@@ -2,6 +2,7 @@ import torch
 from torch import nn
 
 from boltz.data import const
+from boltz.model.layers.confidence_utils import matched_frame_masks, resolved_by_sample
 
 
 def confidence_loss(
@@ -341,7 +342,6 @@ def pae_loss(
     """
     # Retrieve frames and resolved masks
     frames_idx_original = feats["frames_idx"]
-    mask_frame_true = feats["frame_resolved_mask"]
 
     # Adjust the frames for nonpolymers after symmetry correction!
     # NOTE: frames of polymers do not change under symmetry!
@@ -367,7 +367,8 @@ def pae_loss(
 
     # Compute pred frames and mask
     frames_idx_pred, mask_collinear_pred = compute_frame_pred(
-        pred_atom_coords, frames_idx_original, feats, multiplicity
+        pred_atom_coords, frames_idx_original, feats, multiplicity,
+        resolved_mask=true_coords_resolved_mask,
     )
     frame_pred_atom_a, frame_pred_atom_b, frame_pred_atom_c = (
         frames_idx_pred[:, :, :, 0],
@@ -386,15 +387,12 @@ def pae_loss(
     )
 
     # Compute mask for the pae loss
-    b_true_resolved_mask = true_coords_resolved_mask[
-        torch.arange(B // multiplicity)[:, None, None].to(
-            pred_coords_transformed.device
-        ),
-        frame_true_atom_b,
-    ]
+    mask_frame_true, b_true_resolved_mask = matched_frame_masks(
+        feats, true_coords_resolved_mask, frames_idx_true
+    )
 
     pair_mask = (
-        mask_frame_true[:, None, :, None]  # if true frame is invalid
+        mask_frame_true[:, :, :, None]  # if true frame is invalid
         * mask_collinear_true[:, :, :, None]  # if true frame is invalid
         * mask_collinear_pred[:, :, :, None]  # if pred frame is invalid
         * b_true_resolved_mask[:, :, None, :]  # If atom j is not resolved
@@ -545,21 +543,24 @@ def compute_frame_pred(
                 resolved_pair[resolved_pair == 1] = torch.inf
                 indices = torch.sort(dist_mat + resolved_pair, axis=2).indices
             else:
-                if resolved_mask is None:
-                    resolved_mask = feats["atom_resolved_mask"]
+                per_sample = resolved_by_sample(feats, resolved_mask, B // multiplicity, multiplicity)
+                chain_resolved = per_sample[i, :, mask_chain_atom.bool()]
                 resolved_pair = 1 - (
-                    resolved_mask[i][mask_chain_atom.bool()][None, :]
-                    * resolved_mask[i][mask_chain_atom.bool()][:, None]
+                    chain_resolved[:, None, :] * chain_resolved[:, :, None]
                 ).to(torch.float32)
                 resolved_pair[resolved_pair == 1] = torch.inf
                 indices = torch.sort(dist_mat + resolved_pair, axis=2).indices
 
             # Compute the frames
+            center_index = indices[:, :, 0:1]
+            if not inference:
+                own_index = torch.arange(num_atoms, device=indices.device)[None, :, None]
+                center_index = torch.where(chain_resolved[:, :, None].bool(), center_index, own_index)
             frames = (
                 torch.cat(
                     [
                         indices[:, :, 1:2],
-                        indices[:, :, 0:1],
+                        center_index,
                         indices[:, :, 2:3],
                     ],
                     dim=2,
