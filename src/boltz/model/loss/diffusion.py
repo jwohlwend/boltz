@@ -165,7 +165,9 @@ def smooth_lddt_loss(
     # Calculate masked averaging
     eps = eps.repeat_interleave(multiplicity, 0)
     num = (eps * mask).sum(dim=(-1, -2))
-    den = mask.sum(dim=(-1, -2)).clamp(min=1)
-    lddt = num / den
+    den = mask.sum(dim=(-1, -2))
+    valid = den > 0
+    lddt = num / den.clamp(min=1)
 
-    return 1.0 - lddt.mean()
+    # A sample with no valid pairs supplies no smooth-lDDT supervision.
+    return ((1.0 - lddt) * valid).sum() / valid.sum().clamp(min=1)

@@ -117,6 +117,8 @@ def smooth_lddt_loss(
         mask *= coords_mask_i.unsqueeze(-2)
 
         valid_pairs = mask.nonzero()
+        if valid_pairs.shape[0] == 0:
+            continue
         true_dists_i = true_dists[valid_pairs[:, 0], valid_pairs[:, 1]]
 
         pred_coords_i1 = pred_coords[i, valid_pairs[:, 0]]
@@ -135,5 +137,7 @@ def smooth_lddt_loss(
         lddt_i = eps_i.sum() / (valid_pairs.shape[0] + 1e-5)
         lddt.append(lddt_i)
 
-    # average over batch & multiplicity
+    if not lddt:
+        return pred_coords.sum() * 0.0
+    # Average over samples with at least one valid pair.
     return 1.0 - torch.stack(lddt, dim=0).mean(dim=0)
