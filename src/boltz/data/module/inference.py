@@ -88,6 +88,16 @@ def collate(data: list[dict[str, Tensor]]) -> dict[str, Tensor]:
         The collated data.
 
     """
+    failed_records = [d["record"] for d in data if d.get("exception", False)]
+    valid = [d for d in data if not d.get("exception", False)]
+    if not valid:
+        return {
+            "record": [d["record"] for d in data],
+            "exception": True,
+            "failed_records": failed_records,
+        }
+    data = valid
+
     # Get the keys
     keys = data[0].keys()
 
@@ -114,6 +124,9 @@ def collate(data: list[dict[str, Tensor]]) -> dict[str, Tensor]:
 
         # Stack the values
         collated[key] = values
+
+    if failed_records:
+        collated["failed_records"] = failed_records
 
     return collated
 
@@ -170,14 +183,14 @@ class PredictionDataset(torch.utils.data.Dataset):
             )
         except Exception as e:  # noqa: BLE001
             print(f"Failed to load input for {record.id} with error {e}. Skipping.")  # noqa: T201
-            return self.__getitem__(0)
+            return {"record": record, "exception": True}
 
         # Tokenize structure
         try:
             tokenized = self.tokenizer.tokenize(input_data)
         except Exception as e:  # noqa: BLE001
             print(f"Tokenizer failed on {record.id} with error {e}. Skipping.")  # noqa: T201
-            return self.__getitem__(0)
+            return {"record": record, "exception": True}
 
         # Inference specific options
         options = record.inference_options
@@ -206,7 +219,7 @@ class PredictionDataset(torch.utils.data.Dataset):
             )
         except Exception as e:  # noqa: BLE001
             print(f"Featurizer failed on {record.id} with error {e}. Skipping.")  # noqa: T201
-            return self.__getitem__(0)
+            return {"record": record, "exception": True}
 
         features["record"] = record
         return features

@@ -123,6 +123,16 @@ def collate(data: list[dict[str, Tensor]]) -> dict[str, Tensor]:
         The collated data.
 
     """
+    failed_records = [d["record"] for d in data if d.get("exception", False)]
+    valid = [d for d in data if not d.get("exception", False)]
+    if not valid:
+        return {
+            "record": [d["record"] for d in data],
+            "exception": True,
+            "failed_records": failed_records,
+        }
+    data = valid
+
     # Get the keys
     keys = data[0].keys()
 
@@ -150,6 +160,9 @@ def collate(data: list[dict[str, Tensor]]) -> dict[str, Tensor]:
 
         # Stack the values
         collated[key] = values
+
+    if failed_records:
+        collated["failed_records"] = failed_records
 
     return collated
 
@@ -216,15 +229,21 @@ class PredictionDataset(torch.utils.data.Dataset):
         record = self.manifest.records[idx]
 
         # Finalize input data
-        input_data = load_input(
-            record=record,
-            target_dir=self.target_dir,
-            msa_dir=self.msa_dir,
-            constraints_dir=self.constraints_dir,
-            template_dir=self.template_dir,
-            extra_mols_dir=self.extra_mols_dir,
-            affinity=self.affinity,
-        )
+        try:
+            input_data = load_input(
+                record=record,
+                target_dir=self.target_dir,
+                msa_dir=self.msa_dir,
+                constraints_dir=self.constraints_dir,
+                template_dir=self.template_dir,
+                extra_mols_dir=self.extra_mols_dir,
+                affinity=self.affinity,
+            )
+        except Exception as e:  # noqa: BLE001
+            print(  # noqa: T201
+                f"Failed to load input for {record.id} with error {e}. Skipping."
+            )
+            return {"record": record, "exception": True}
 
         # Tokenize structure
         try:
@@ -233,7 +252,7 @@ class PredictionDataset(torch.utils.data.Dataset):
             print(  # noqa: T201
                 f"Tokenizer failed on {record.id} with error {e}. Skipping."
             )
-            return self.__getitem__(0)
+            return {"record": record, "exception": True}
 
         if self.affinity:
             try:
@@ -244,7 +263,7 @@ class PredictionDataset(torch.utils.data.Dataset):
                 )
             except Exception as e:  # noqa: BLE001
                 print(f"Cropper failed on {record.id} with error {e}. Skipping.")  # noqa: T201
-                return self.__getitem__(0)
+                return {"record": record, "exception": True}
 
         # Load conformers
         try:
@@ -256,7 +275,7 @@ class PredictionDataset(torch.utils.data.Dataset):
             molecules.update(load_molecules(self.mol_dir, mol_names))
         except Exception as e:  # noqa: BLE001
             print(f"Molecule loading failed for {record.id} with error {e}. Skipping.")
-            return self.__getitem__(0)
+            return {"record": record, "exception": True}
 
         # Inference specific options
         options = record.inference_options
@@ -296,7 +315,7 @@ class PredictionDataset(torch.utils.data.Dataset):
 
             traceback.print_exc()
             print(f"Featurizer failed on {record.id} with error {e}. Skipping.")  # noqa: T201
-            return self.__getitem__(0)
+            return {"record": record, "exception": True}
 
         # Add record
         features["record"] = record
