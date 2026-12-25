@@ -1240,13 +1240,23 @@ def parse_boltz_schema(  # noqa: C901, PLR0915, PLR0912
                 seq = standardize(seq)
 
             mol = AllChem.MolFromSmiles(seq)
+            if mol is None:
+                msg = f"Failed to parse SMILES: {seq}"
+                raise ValueError(msg)
             mol = AllChem.AddHs(mol)
 
-            # Set atom names
-            canonical_order = AllChem.CanonicalRankAtoms(mol)
+            # Set canonical per-element atom names within the 4-character PDB limit
             Chem.AssignStereochemistry(mol, force=True, cleanIt=True)
-            for atom, can_idx in zip(mol.GetAtoms(), canonical_order):
-                atom_name = atom.GetSymbol().upper() + str(can_idx + 1)
+            canonical_order = AllChem.CanonicalRankAtoms(mol)
+            element_counts: dict[str, int] = {}
+            atoms_by_rank = sorted(
+                zip(canonical_order, mol.GetAtoms()),
+                key=lambda item: (item[0], item[1].GetIdx()),
+            )
+            for _, atom in atoms_by_rank:
+                symbol = atom.GetSymbol().upper()
+                element_counts[symbol] = element_counts.get(symbol, 0) + 1
+                atom_name = f"{symbol}{element_counts[symbol]}"
                 if len(atom_name) > 4:
                     msg = (
                         f"{seq} has an atom with a name longer than "
