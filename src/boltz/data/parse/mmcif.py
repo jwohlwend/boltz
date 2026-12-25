@@ -567,8 +567,11 @@ def parse_polymer(  # noqa: C901, PLR0915, PLR0912
         If the alignment fails.
 
     """
-    # Ignore microheterogeneities (pick first)
+    # Ignore microheterogeneities (pick first); fall back to observed residues
+    # when _entity_poly_seq / SEQRES metadata is absent.
     sequence = [gemmi.Entity.first_mon(item) for item in sequence]
+    if not sequence:
+        sequence = [res.name for res in polymer]
 
     # Align full sequence to polymer residues
     # This is a simple way to handle all the different numbering schemes
@@ -798,6 +801,9 @@ def parse_connection(
     return conn
 
 
+_compute_interfaces = compute_interfaces
+
+
 def parse_mmcif(  # noqa: C901, PLR0915, PLR0912
     path: str,
     mols: Optional[dict[str, Mol]] = None,
@@ -826,8 +832,40 @@ def parse_mmcif(  # noqa: C901, PLR0915, PLR0912
     # set mols
     mols = {} if mols is None else mols
 
-    # Parse MMCIF input file
-    block = gemmi.cif.read(str(path))[0]
+    # Parse MMCIF input file and select the first block containing _atom_site
+    doc = gemmi.cif.read(str(path))
+    if not len(doc):
+        msg = f"No CIF data blocks found in {path}"
+        raise ValueError(msg)
+    block = next(
+        (b for b in doc if b.find_mmcif_category("_atom_site.")),
+        doc[0],
+    )
+    atom_site = block.get_mmcif_category("_atom_site.")
+    if atom_site and "Cartn_x" in atom_site:
+        n_rows = len(atom_site["Cartn_x"])
+        updated = False
+        for dst, src in (
+            ("label_asym_id", "auth_asym_id"),
+            ("auth_asym_id", "label_asym_id"),
+        ):
+            if dst not in atom_site and src in atom_site:
+                atom_site[dst] = list(atom_site[src])
+                updated = True
+        if "id" not in atom_site:
+            atom_site["id"] = [str(idx + 1) for idx in range(n_rows)]
+            updated = True
+        if "label_alt_id" not in atom_site:
+            atom_site["label_alt_id"] = [None] * n_rows
+            updated = True
+        if "auth_seq_id" not in atom_site and "label_seq_id" in atom_site:
+            atom_site["auth_seq_id"] = [
+                str(v) if v not in (False, None, ".", "?") else "1"
+                for v in atom_site["label_seq_id"]
+            ]
+            updated = True
+        if updated:
+            block.set_mmcif_category("_atom_site.", atom_site)
 
     # Extract medatadata
     deposit_date, release_date, revision_date = get_dates(block)
@@ -837,6 +875,9 @@ def parse_mmcif(  # noqa: C901, PLR0915, PLR0912
 
     # Load structure object
     structure = gemmi.make_structure_from_block(block)
+    if not len(structure) or not any(len(chain) for chain in structure[0]):
+        msg = f"No structure models found in {path}"
+        raise ValueError(msg)
 
     # Clean up the structure
     structure.merge_chain_parts()
@@ -850,6 +891,21 @@ def parse_mmcif(  # noqa: C901, PLR0915, PLR0912
         how = gemmi.HowToNameCopiedChain.AddNumber
         assembly_name = structure.assemblies[0].name
         structure.transform_to_assembly(assembly_name, how=how)
+
+    if not len(structure) or not any(len(chain) for chain in structure[0]):
+        msg = f"No non-water, non-hydrogen chains found in {path}"
+        raise ValueError(msg)
+
+    # Synthesize missing _entity metadata (e.g. PyMOL / Gemmi / Phenix CIFs)
+    known_subchains = {
+        sc_id for ent in structure.entities for sc_id in ent.subchains
+    }
+    if not structure.entities or any(
+        raw_chain.subchain_id() not in known_subchains
+        for raw_chain in structure[0].subchains()
+    ):
+        structure.setup_entities()
+        structure.ensure_entities()
 
     # Parse entities
     # Create mapping from subchain id to entity
@@ -1204,7 +1260,7 @@ def parse_mmcif(  # noqa: C901, PLR0915, PLR0912
 
     # Compute interface chains (find chains with a heavy atom within 5A)
     if compute_interfaces:
-        interfaces = compute_interfaces(atoms, chains)
+        interfaces = _compute_interfaces(atoms, chains)
     else:
         interfaces = np.array([], dtype=Interface)
 
