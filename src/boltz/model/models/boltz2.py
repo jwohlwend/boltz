@@ -1056,6 +1056,11 @@ class Boltz2(LightningModule):
                 validator.on_epoch_end(model=self)
 
     def predict_step(self, batch: Any, batch_idx: int, dataloader_idx: int = 0) -> dict:
+        if batch.get("exception", False):
+            return {
+                "exception": True,
+                "failed_count": len(batch.get("record", ())) or 1,
+            }
         try:
             out = self(
                 batch,
@@ -1066,6 +1071,8 @@ class Boltz2(LightningModule):
                 run_confidence_sequentially=True,
             )
             pred_dict = {"exception": False}
+            if batch.get("failed_records"):
+                pred_dict["failed_count"] = len(batch["failed_records"])
             if "keys_dict_batch" in self.predict_args:
                 for key in self.predict_args["keys_dict_batch"]:
                     pred_dict[key] = batch[key]
@@ -1126,7 +1133,14 @@ class Boltz2(LightningModule):
                 print("| WARNING: ran out of memory, skipping batch")
                 torch.cuda.empty_cache()
                 gc.collect()
-                return {"exception": True}
+                return {
+                    "exception": True,
+                    "failed_count": (
+                        len(batch.get("record", ()))
+                        + len(batch.get("failed_records", ()))
+                    )
+                    or 1,
+                }
             else:
                 raise e
 

@@ -58,8 +58,10 @@ class BoltzWriter(BasePredictionWriter):
     ) -> None:
         """Write the predictions to disk."""
         if prediction["exception"]:
-            self.failed += 1
+            self.failed += prediction.get("failed_count", 1)
             return
+        if prediction.get("failed_count", 0):
+            self.failed += prediction["failed_count"]
 
         # Get the records
         records: list[Record] = batch["record"]
@@ -301,8 +303,10 @@ class BoltzAffinityWriter(BasePredictionWriter):
     ) -> None:
         """Write the predictions to disk."""
         if prediction["exception"]:
-            self.failed += 1
+            self.failed += prediction.get("failed_count", 1)
             return
+        if prediction.get("failed_count", 0):
+            self.failed += prediction["failed_count"]
         # Dump affinity summary
         affinity_summary = {}
         pred_affinity_value = prediction["affinity_pred_value"]
