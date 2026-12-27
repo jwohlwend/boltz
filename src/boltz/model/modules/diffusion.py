@@ -16,7 +16,6 @@ from boltz.model.loss.diffusion import (
     smooth_lddt_loss,
     weighted_rigid_align,
 )
-from boltz.model.modules.utils import center_random_augmentation
 from boltz.model.modules.encoders import (
     AtomAttentionDecoder,
     AtomAttentionEncoder,
@@ -30,8 +29,9 @@ from boltz.model.modules.transformers import (
 )
 from boltz.model.modules.utils import (
     LinearNoBias,
-    compute_random_augmentation,
+    center,
     center_random_augmentation,
+    compute_random_augmentation,
     default,
     log,
 )
@@ -502,12 +502,12 @@ class AtomDiffusion(Module):
             random_R, random_tr = compute_random_augmentation(
                 multiplicity, device=atom_coords.device, dtype=atom_coords.dtype
             )
-            atom_coords = atom_coords - atom_coords.mean(dim=-2, keepdims=True)
+            atom_coords = center(atom_coords, atom_mask)
             atom_coords = (
                 torch.einsum("bmd,bds->bms", atom_coords, random_R) + random_tr
             )
             if atom_coords_denoised is not None:
-                atom_coords_denoised -= atom_coords_denoised.mean(dim=-2, keepdims=True)
+                atom_coords_denoised = center(atom_coords_denoised, atom_mask)
                 atom_coords_denoised = (
                     torch.einsum("bmd,bds->bms", atom_coords_denoised, random_R)
                     + random_tr
