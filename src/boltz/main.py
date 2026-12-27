@@ -296,7 +296,7 @@ def check_inputs(data: Path) -> list[Path]:
 
     # Check if data is a directory
     if data.is_dir():
-        data: list[Path] = list(data.glob("*"))
+        data: list[Path] = sorted(data.glob("*"))
 
         # Filter out non .fasta or .yaml files, raise
         # an error on directory and other file types
@@ -725,7 +725,7 @@ def process_inputs(
     records_dir = out_dir / "processed" / "records"
     if records_dir.exists():
         # Load existing records
-        existing = [Record.load(p) for p in records_dir.glob("*.json")]
+        existing = [Record.load(p) for p in sorted(records_dir.glob("*.json"))]
         processed_ids = {record.id for record in existing}
 
         # Filter to missing only
@@ -803,7 +803,7 @@ def process_inputs(
             process_input_partial(path)
 
     # Load all records and write manifest
-    records = [Record.load(p) for p in records_dir.glob("*.json")]
+    records = [Record.load(p) for p in sorted(records_dir.glob("*.json"))]
     manifest = Manifest(records)
     manifest.dump(out_dir / "processed" / "manifest.json")
 
@@ -1100,7 +1100,7 @@ def predict(  # noqa: C901, PLR0915, PLR0912
 
     # Set seed if desired
     if seed is not None:
-        seed_everything(seed)
+        seed = seed_everything(seed)
 
     for key in ["CUEQ_DEFAULT_CONFIG", "CUEQ_DISABLE_AOT_TUNING"]:
         # Disable kernel tuning by default,
@@ -1279,6 +1279,7 @@ def predict(  # noqa: C901, PLR0915, PLR0912
                 template_dir=processed.template_dir,
                 extra_mols_dir=processed.extra_mols_dir,
                 override_method=method,
+                seed=seed,
             )
         else:
             data_module = BoltzInferenceDataModule(
@@ -1287,6 +1288,7 @@ def predict(  # noqa: C901, PLR0915, PLR0912
                 msa_dir=processed.msa_dir,
                 num_workers=num_workers,
                 constraints_dir=processed.constraints_dir,
+                seed=seed,
             )
 
         # Load model
@@ -1304,6 +1306,7 @@ def predict(  # noqa: C901, PLR0915, PLR0912
             "write_confidence_summary": True,
             "write_full_pae": write_full_pae,
             "write_full_pde": write_full_pde,
+            "seed": seed,
         }
 
         steering_args = BoltzSteeringParams()
@@ -1367,6 +1370,7 @@ def predict(  # noqa: C901, PLR0915, PLR0912
             extra_mols_dir=processed.extra_mols_dir,
             override_method="other",
             affinity=True,
+            seed=seed,
         )
 
         predict_affinity_args = {
@@ -1377,6 +1381,7 @@ def predict(  # noqa: C901, PLR0915, PLR0912
             "write_confidence_summary": False,
             "write_full_pae": False,
             "write_full_pde": False,
+            "seed": seed,
         }
 
         # Load affinity model

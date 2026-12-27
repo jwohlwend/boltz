@@ -127,6 +127,7 @@ class PredictionDataset(torch.utils.data.Dataset):
         target_dir: Path,
         msa_dir: Path,
         constraints_dir: Optional[Path] = None,
+        seed: Optional[int] = None,
     ) -> None:
         """Initialize the training dataset.
 
@@ -138,6 +139,8 @@ class PredictionDataset(torch.utils.data.Dataset):
             The path to the target directory.
         msa_dir : Path
             The path to the msa directory.
+        seed : Optional[int]
+            Optional random seed for per-item featurization reproducibility.
 
         """
         super().__init__()
@@ -145,6 +148,7 @@ class PredictionDataset(torch.utils.data.Dataset):
         self.target_dir = target_dir
         self.msa_dir = msa_dir
         self.constraints_dir = constraints_dir
+        self.seed = seed
         self.tokenizer = BoltzTokenizer()
         self.featurizer = BoltzFeaturizer()
 
@@ -191,19 +195,22 @@ class PredictionDataset(torch.utils.data.Dataset):
 
         # Compute features
         try:
-            features = self.featurizer.process(
-                tokenized,
-                training=False,
-                max_atoms=None,
-                max_tokens=None,
-                max_seqs=const.max_msa_seqs,
-                pad_to_max_seqs=False,
-                symmetries={},
-                compute_symmetries=False,
-                inference_binder=binder,
-                inference_pocket=pocket,
-                compute_constraint_features=True,
-            )
+            with torch.random.fork_rng(devices=[], enabled=self.seed is not None):
+                if self.seed is not None:
+                    torch.default_generator.manual_seed(int(self.seed))
+                features = self.featurizer.process(
+                    tokenized,
+                    training=False,
+                    max_atoms=None,
+                    max_tokens=None,
+                    max_seqs=const.max_msa_seqs,
+                    pad_to_max_seqs=False,
+                    symmetries={},
+                    compute_symmetries=False,
+                    inference_binder=binder,
+                    inference_pocket=pocket,
+                    compute_constraint_features=True,
+                )
         except Exception as e:  # noqa: BLE001
             print(f"Featurizer failed on {record.id} with error {e}. Skipping.")  # noqa: T201
             return self.__getitem__(0)
@@ -233,6 +240,7 @@ class BoltzInferenceDataModule(pl.LightningDataModule):
         msa_dir: Path,
         num_workers: int,
         constraints_dir: Optional[Path] = None,
+        seed: Optional[int] = None,
     ) -> None:
         """Initialize the DataModule.
 
@@ -248,6 +256,7 @@ class BoltzInferenceDataModule(pl.LightningDataModule):
         self.target_dir = target_dir
         self.msa_dir = msa_dir
         self.constraints_dir = constraints_dir
+        self.seed = seed
 
     def predict_dataloader(self) -> DataLoader:
         """Get the training dataloader.
@@ -263,6 +272,7 @@ class BoltzInferenceDataModule(pl.LightningDataModule):
             target_dir=self.target_dir,
             msa_dir=self.msa_dir,
             constraints_dir=self.constraints_dir,
+            seed=self.seed,
         )
         return DataLoader(
             dataset,

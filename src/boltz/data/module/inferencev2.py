@@ -168,6 +168,7 @@ class PredictionDataset(torch.utils.data.Dataset):
         extra_mols_dir: Optional[Path] = None,
         override_method: Optional[str] = None,
         affinity: bool = False,
+        seed: Optional[int] = None,
     ) -> None:
         """Initialize the training dataset.
 
@@ -185,6 +186,8 @@ class PredictionDataset(torch.utils.data.Dataset):
             The path to the constraints directory.
         template_dir : Optional[Path]
             The path to the template directory.
+        seed : Optional[int]
+            Optional random seed for per-item featurization reproducibility.
 
         """
         super().__init__()
@@ -200,6 +203,7 @@ class PredictionDataset(torch.utils.data.Dataset):
         self.extra_mols_dir = extra_mols_dir
         self.override_method = override_method
         self.affinity = affinity
+        self.seed = seed
         if self.affinity:
             self.cropper = AffinityCropper()
 
@@ -269,28 +273,31 @@ class PredictionDataset(torch.utils.data.Dataset):
             )
 
         # Get random seed
-        seed = 42
+        seed = 42 if self.seed is None else self.seed
         random = np.random.default_rng(seed)
 
         # Compute features
         try:
-            features = self.featurizer.process(
-                tokenized,
-                molecules=molecules,
-                random=random,
-                training=False,
-                max_atoms=None,
-                max_tokens=None,
-                max_seqs=const.max_msa_seqs,
-                pad_to_max_seqs=False,
-                single_sequence_prop=0.0,
-                compute_frames=True,
-                inference_pocket_constraints=pocket_constraints,
-                inference_contact_constraints=contact_constraints,
-                compute_constraint_features=True,
-                override_method=self.override_method,
-                compute_affinity=self.affinity,
-            )
+            with torch.random.fork_rng(devices=[], enabled=self.seed is not None):
+                if self.seed is not None:
+                    torch.default_generator.manual_seed(int(self.seed))
+                features = self.featurizer.process(
+                    tokenized,
+                    molecules=molecules,
+                    random=random,
+                    training=False,
+                    max_atoms=None,
+                    max_tokens=None,
+                    max_seqs=const.max_msa_seqs,
+                    pad_to_max_seqs=False,
+                    single_sequence_prop=0.0,
+                    compute_frames=True,
+                    inference_pocket_constraints=pocket_constraints,
+                    inference_contact_constraints=contact_constraints,
+                    compute_constraint_features=True,
+                    override_method=self.override_method,
+                    compute_affinity=self.affinity,
+                )
         except Exception as e:  # noqa: BLE001
             import traceback
 
@@ -329,6 +336,7 @@ class Boltz2InferenceDataModule(pl.LightningDataModule):
         extra_mols_dir: Optional[Path] = None,
         override_method: Optional[str] = None,
         affinity: bool = False,
+        seed: Optional[int] = None,
     ) -> None:
         """Initialize the DataModule.
 
@@ -352,6 +360,8 @@ class Boltz2InferenceDataModule(pl.LightningDataModule):
             The path to the extra molecules directory.
         override_method : Optional[str]
             The method to override.
+        seed : Optional[int]
+            Optional random seed for per-item featurization reproducibility.
 
         """
         super().__init__()
@@ -365,6 +375,7 @@ class Boltz2InferenceDataModule(pl.LightningDataModule):
         self.extra_mols_dir = extra_mols_dir
         self.override_method = override_method
         self.affinity = affinity
+        self.seed = seed
 
     def predict_dataloader(self) -> DataLoader:
         """Get the training dataloader.
@@ -385,6 +396,7 @@ class Boltz2InferenceDataModule(pl.LightningDataModule):
             extra_mols_dir=self.extra_mols_dir,
             override_method=self.override_method,
             affinity=self.affinity,
+            seed=self.seed,
         )
         return DataLoader(
             dataset,

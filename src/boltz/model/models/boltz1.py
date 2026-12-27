@@ -4,7 +4,7 @@ from typing import Any, Optional
 
 import torch
 import torch._dynamo
-from pytorch_lightning import LightningModule
+from pytorch_lightning import LightningModule, seed_everything
 from torch import Tensor, nn
 from torchmetrics import MeanMetric
 
@@ -1152,6 +1152,8 @@ class Boltz1(LightningModule):
 
     def predict_step(self, batch: Any, batch_idx: int, dataloader_idx: int = 0) -> Any:
         try:
+            if self.predict_args.get("seed") is not None:
+                seed_everything(self.predict_args["seed"], verbose=False)
             out = self(
                 batch,
                 recycling_steps=self.predict_args["recycling_steps"],
