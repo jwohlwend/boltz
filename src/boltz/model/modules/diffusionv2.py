@@ -27,6 +27,7 @@ from boltz.model.modules.transformersv2 import (
 )
 from boltz.model.modules.utils import (
     LinearNoBias,
+    center,
     center_random_augmentation,
     compute_random_augmentation,
     default,
@@ -351,12 +352,12 @@ class AtomDiffusion(Module):
             random_R, random_tr = compute_random_augmentation(
                 multiplicity, device=atom_coords.device, dtype=atom_coords.dtype
             )
-            atom_coords = atom_coords - atom_coords.mean(dim=-2, keepdims=True)
+            atom_coords = center(atom_coords, atom_mask)
             atom_coords = (
                 torch.einsum("bmd,bds->bms", atom_coords, random_R) + random_tr
             )
             if atom_coords_denoised is not None:
-                atom_coords_denoised -= atom_coords_denoised.mean(dim=-2, keepdims=True)
+                atom_coords_denoised = center(atom_coords_denoised, atom_mask)
                 atom_coords_denoised = (
                     torch.einsum("bmd,bds->bms", atom_coords_denoised, random_R)
                     + random_tr
